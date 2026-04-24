@@ -361,7 +361,10 @@ class TrajectoryCollector:
             batch = batch.union(batch_output)
             
             text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
-            
+
+            # Store raw action text for segment-level methods (e.g., SegPO)
+            batch.non_tensor_batch['action_text'] = np.array(text_actions, dtype=object)
+
             next_obs, rewards, dones, infos = envs.step(text_actions)
 
             

@@ -49,4 +49,25 @@ if Version(vllm_package_version) <= Version("0.6.3"):
     from .vllm_rollout import vLLMRollout  # noqa: F401
 else:
     vllm_mode = "spmd"
+    _is_rocm = any(k in os.environ for k in ("ROCM_PATH", "HIP_VISIBLE_DEVICES", "VLLM_USE_ROCM", "ROCM_HOME"))
+    if _is_rocm:
+        # vLLM 0.11+ always uses the V1 engine. The V1 engine's CuMemAllocator calls
+        # snapshot() during model loading, but ROCm does not support CUDA memory pools
+        # so snapshot() returns None, causing a TypeError.
+        # Patch use_memory_pool to a no-op before vllm is imported so the patch takes
+        # effect when the worker loads the model.
+        os.environ["VLLM_USE_V1"] = "1"
+        import contextlib
+
+        try:
+            import vllm.device_allocator.cumem as _cumem
+
+            @contextlib.contextmanager
+            def _rocm_noop_use_memory_pool(self, tag=""):
+                yield
+
+            _cumem.CuMemAllocator.use_memory_pool = _rocm_noop_use_memory_pool
+        except Exception as _e:
+            import warnings
+            warnings.warn(f"[verl ROCm] Failed to patch vLLM CuMemAllocator: {_e}")
     from .vllm_rollout_spmd import vLLMAsyncRollout, vLLMRollout  # noqa: F401

@@ -104,13 +104,15 @@ class HFRollout(BaseRollout):
         param_ctx = contextlib.nullcontext()
 
         if isinstance(self.module, FSDP):
-            # recurse need to set to False according to https://github.com/pytorch/pytorch/issues/100069
             param_ctx = FSDP.summon_full_params(self.module, writeback=False, recurse=False)
         with param_ctx, torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            # Do NOT pass position_ids to generate(). HuggingFace internally computes
+            # them from attention_mask, which handles left-padding correctly.
+            # Passing explicit position_ids causes degenerate/repetitive output because
+            # HF's auto-regressive position tracking conflicts with externally provided ids.
             output = self.module.generate(
                 input_ids=idx,
                 attention_mask=attention_mask,
-                position_ids=position_ids,
                 do_sample=do_sample,
                 max_new_tokens=response_length,
                 eos_token_id=eos_token_id,

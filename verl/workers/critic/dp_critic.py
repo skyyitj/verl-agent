@@ -21,7 +21,6 @@ import os
 
 import torch
 import torch.distributed
-from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
 from torch import nn, optim
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
@@ -37,11 +36,84 @@ from verl.workers.critic import BasePPOCritic
 from verl.utils.device import get_device_name, get_torch_device, is_npu_available, is_cuda_available
 
 
-if is_cuda_available:
-    from flash_attn.bert_padding import pad_input, unpad_input, rearrange, index_first_axis
-elif is_npu_available:
-    from transformers.integrations.npu_flash_attention import pad_input, unpad_input, rearrange, index_first_axis
+def _unpad_input_fallback(hidden_states, attention_mask):
+    """Pure PyTorch fallback for flash_attn.bert_padding.unpad_input."""
+    seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
+    indices = torch.nonzero(attention_mask.flatten(), as_tuple=False).flatten()
+    max_seqlen_in_batch = seqlens_in_batch.max().item()
+    cu_seqlens = torch.nn.functional.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0))
+    output = hidden_states.reshape(-1, *hidden_states.shape[2:])[indices]
+    return output, indices, cu_seqlens, max_seqlen_in_batch
 
+
+def _index_first_axis_fallback(hidden_states, indices):
+    """Pure PyTorch fallback for flash_attn.bert_padding.index_first_axis."""
+    return hidden_states[indices]
+
+
+def _pad_input_fallback(hidden_states, indices, batch, seqlen):
+    """Pure PyTorch fallback for flash_attn.bert_padding.pad_input."""
+    output = torch.zeros(batch * seqlen, *hidden_states.shape[1:], device=hidden_states.device, dtype=hidden_states.dtype)
+    output[indices] = hidden_states
+    return output.reshape(batch, seqlen, *hidden_states.shape[1:])
+
+
+    """Pure PyTorch fallback for flash_attn.bert_padding.pad_input."""
+    output = torch.zeros(batch_size * seqlen, *hidden_states.shape[1:], device=hidden_states.device, dtype=hidden_states.dtype)
+    output[indices] = hidden_states
+    return output.reshape(batch_size, seqlen, *hidden_states.shape[1:])
+
+
+def _rearrange_fallback(tensor, pattern):
+    """Minimal pure-PyTorch fallback for einops.rearrange.
+    Only supports the two patterns used in dp_actor / dp_critic:
+      'c b s ... -> (b s) c ...'
+      'b s ... -> (b s) ...'
+    """
+    if pattern == "c b s ... -> (b s) c ...":
+        c, b, s = tensor.shape[:3]
+        rest = tensor.shape[3:]
+        return tensor.permute(1, 2, 0, *range(3, tensor.dim())).reshape(b * s, c, *rest)
+    elif pattern == "b s ... -> (b s) ...":
+        b, s = tensor.shape[:2]
+        rest = tensor.shape[2:]
+        return tensor.reshape(b * s, *rest)
+    else:
+        raise NotImplementedError(f"_rearrange_fallback does not support pattern: {pattern}")
+
+
+try:
+    from einops import rearrange
+except ImportError:
+    rearrange = _rearrange_fallback
+
+# Try to import flash_attn utilities; fall back to pure-PyTorch implementations
+# so that use_remove_padding works on ROCm and other non-CUDA environments.
+unpad_input = _unpad_input_fallback
+pad_input = _pad_input_fallback
+index_first_axis = _index_first_axis_fallback
+
+if is_cuda_available:
+    try:
+        from flash_attn.bert_padding import pad_input, unpad_input, rearrange, index_first_axis
+        if unpad_input is None:
+            raise ImportError("flash_attn.bert_padding.unpad_input is None (ROCm C extension not functional)")
+    except Exception:
+        logging.warning("flash_attn.bert_padding not available (CUDA/ROCm), using pure PyTorch fallback")
+        unpad_input = _unpad_input_fallback
+        pad_input = _pad_input_fallback
+        index_first_axis = _index_first_axis_fallback
+        rearrange = _rearrange_fallback
+elif is_npu_available:
+    try:
+        from transformers.integrations.npu_flash_attention import pad_input, unpad_input, rearrange, index_first_axis
+        if unpad_input is None:
+            raise ImportError("npu unpad_input is None")
+    except Exception:
+        logging.warning("npu_flash_attention not available, using pure PyTorch fallback")
+        unpad_input = _unpad_input_fallback
+        pad_input = _pad_input_fallback
+        rearrange = _rearrange_fallback
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -78,8 +150,7 @@ class DataParallelPPOCritic(BasePPOCritic):
 
                 # unpad the position_ids to align the rotary
                 if position_ids.dim() == 3:
-                    position_ids_rmpad =
-                    index_first_axis(rearrange(position_ids, "c b s ... -> (b s) c ..."), indices).transpose(0, 1).unsqueeze(1)  # (4, bsz, seqlen) -> (4, 1, bsz * seqlen)
+                    position_ids_rmpad = index_first_axis(rearrange(position_ids, "c b s ... -> (b s) c ..."), indices).transpose(0, 1).unsqueeze(1)  # (4, bsz, seqlen) -> (4, 1, bsz * seqlen)
                 else:
                     position_ids_rmpad = index_first_axis(rearrange(position_ids.unsqueeze(-1), "b s ... -> (b s) ..."), indices).transpose(0, 1)
 

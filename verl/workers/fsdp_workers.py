@@ -207,7 +207,9 @@ class ActorRolloutRefWorker(Worker):
             torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
         # override model kwargs
-        actor_model_config = AutoConfig.from_pretrained(local_path, trust_remote_code=trust_remote_code, attn_implementation="flash_attention_2")
+        _is_rocm = hasattr(torch.version, "hip") and torch.version.hip is not None
+        _default_attn_impl = "sdpa" if _is_rocm else "flash_attention_2"
+        actor_model_config = AutoConfig.from_pretrained(local_path, trust_remote_code=trust_remote_code, attn_implementation=_default_attn_impl)
                 
         # patch for kimi-vl
         if getattr(actor_model_config, "model_type", None) == "kimi_vl":
@@ -235,11 +237,22 @@ class ActorRolloutRefWorker(Worker):
             else:
                 actor_module_class = AutoModelForCausalLM
 
+            # Use sdpa if flash_attn is unavailable (e.g. incompatible ROCm version)
+            def _flash_attn_available():
+                if _is_rocm:
+                    return False
+                try:
+                    from flash_attn.flash_attn_interface import flash_attn_func  # noqa: F401
+                    return True
+                except (ImportError, Exception):
+                    return False
+            _fa_kwargs = {} if _flash_attn_available() else {"attn_implementation": "sdpa"}
             actor_module = actor_module_class.from_pretrained(
                 pretrained_model_name_or_path=local_path,
                 torch_dtype=torch_dtype,
                 config=actor_model_config,
                 trust_remote_code=trust_remote_code,
+                **_fa_kwargs,
             )
 
             # Apply Liger kernel to the model if use_liger is set to True
@@ -876,7 +889,9 @@ class CriticWorker(Worker):
 
         from transformers import AutoConfig, AutoModelForTokenClassification
 
-        critic_model_config = AutoConfig.from_pretrained(local_path, attn_implementation="flash_attention_2", trust_remote_code=config.model.get("trust_remote_code", False))
+        _is_rocm = hasattr(torch.version, "hip") and torch.version.hip is not None
+        _attn_impl = "sdpa" if _is_rocm else "flash_attention_2"
+        critic_model_config = AutoConfig.from_pretrained(local_path, attn_implementation=_attn_impl, trust_remote_code=config.model.get("trust_remote_code", False))
         critic_model_config.num_labels = 1
         # patch for kimi-vl
         if getattr(critic_model_config, "model_type", None) == "kimi_vl":
@@ -1196,11 +1211,13 @@ class RewardModelWorker(Worker):
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
             model_config.classifier_dropout = 0.0
+            _is_rocm = hasattr(torch.version, "hip") and torch.version.hip is not None
+            _attn_impl = "sdpa" if _is_rocm else "flash_attention_2"
             reward_module = AutoModelForTokenClassification.from_pretrained(
                 pretrained_model_name_or_path=local_path,
                 config=model_config,
                 torch_dtype=torch.bfloat16,
-                attn_implementation="flash_attention_2",
+                attn_implementation=_attn_impl,
                 trust_remote_code=trust_remote_code,
             )
 

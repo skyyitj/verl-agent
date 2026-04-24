@@ -61,6 +61,7 @@ from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.rollout.async_server import AsyncLLMServerManager
 from gigpo import core_gigpo
+from segpo import core_segpo
 
 from agent_system.multi_turn_rollout import TrajectoryCollector, adjust_batch
 
@@ -94,6 +95,7 @@ class AdvantageEstimator(str, Enum):
     RLOO = "rloo"
     GRPO_PASSK = "grpo_passk"
     GiGPO = 'gigpo'
+    SegPO = 'segpo'
 
 
 @dataclass
@@ -241,7 +243,7 @@ def compute_response_mask(data: DataProto):
     return attention_mask[:, -response_length:]
 
 
-def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, step_advantage_w=1.0, gigpo_mode="mean_std_norm", gigpo_enable_similarity=False, gigpo_similarity_thresh=0.95, **kwargs):
+def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, step_advantage_w=1.0, gigpo_mode="mean_std_norm", gigpo_enable_similarity=False, gigpo_similarity_thresh=0.95, segpo_traj_advantage_w=1.0, segpo_segment_advantage_w=1.0, segpo_mode="mean_std_norm", **kwargs):
     """Compute advantage estimates for policy optimization.
 
     This function computes advantage estimates using various estimators like GAE, GRPO, REINFORCE++, etc.
@@ -357,6 +359,20 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             )
         data.batch['advantages'] = advantages
         data.batch['returns'] = returns
+    elif adv_estimator == AdvantageEstimator.SegPO:
+        advantages, returns = core_segpo.compute_segpo_outcome_advantage(
+            token_level_rewards=data.batch['token_level_rewards'],
+            response_mask=data.batch['response_mask'],
+            index=data.non_tensor_batch['uid'],
+            traj_index=data.non_tensor_batch['traj_uid'],
+            segment_returns=data.batch['segment_returns'],
+            segment_role=data.non_tensor_batch['segment_role'],
+            traj_advantage_w=segpo_traj_advantage_w,
+            segment_advantage_w=segpo_segment_advantage_w,
+            mode=segpo_mode,
+        )
+        data.batch['advantages'] = advantages
+        data.batch['returns'] = returns
     else:
         raise NotImplementedError
     return data
@@ -451,7 +467,8 @@ class RayPPOTrainer:
             AdvantageEstimator.REMAX,
             AdvantageEstimator.RLOO,
             AdvantageEstimator.REINFORCE_PLUS_PLUS_BASELINE,
-            AdvantageEstimator.GiGPO
+            AdvantageEstimator.GiGPO,
+            AdvantageEstimator.SegPO,
         ]:
             self.use_critic = False
         else:
@@ -1114,6 +1131,28 @@ class RayPPOTrainer:
                             gamma=self.config.algorithm.gamma
                         )
                         batch.batch['step_rewards'] = step_rewards_tensor
+
+                    if self.config.algorithm.adv_estimator == AdvantageEstimator.SegPO:
+                        # Build segment metadata (role, uid, index, count) per step
+                        seg_role, seg_uid, seg_index, seg_num = core_segpo.build_segment_info(
+                            batch=batch,
+                            env_name=self.config.env.env_name.split('/')[0] if '/' in self.config.env.env_name else self.config.env.env_name,
+                        )
+                        batch.non_tensor_batch['segment_role'] = seg_role
+                        batch.non_tensor_batch['segment_uid'] = seg_uid
+                        batch.non_tensor_batch['segment_index'] = seg_index
+                        batch.non_tensor_batch['num_segments'] = seg_num
+
+                        # Compute blended segment returns
+                        segment_returns = core_segpo.compute_segment_returns(
+                            batch=batch,
+                            gamma=self.config.algorithm.gamma,
+                            lambda_0=self.config.algorithm.segpo.lambda_0,
+                            segment_role=seg_role,
+                            segment_index=seg_index,
+                            num_segments=seg_num,
+                        )
+                        batch.batch['segment_returns'] = segment_returns
                     
                     batch = adjust_batch(self.config, batch)
 
@@ -1231,8 +1270,11 @@ class RayPPOTrainer:
                             pf_ppo_weight_pow=self.config.algorithm.pf_ppo.weight_pow,
                             step_advantage_w=self.config.algorithm.gigpo.step_advantage_w,
                             gigpo_mode=self.config.algorithm.gigpo.mode,
-                            gigpo_enable_similarity= self.config.algorithm.gigpo.enable_similarity,
+                            gigpo_enable_similarity=self.config.algorithm.gigpo.enable_similarity,
                             gigpo_similarity_thresh=self.config.algorithm.gigpo.similarity_thresh,
+                            segpo_traj_advantage_w=self.config.algorithm.segpo.traj_advantage_w,
+                            segpo_segment_advantage_w=self.config.algorithm.segpo.segment_advantage_w,
+                            segpo_mode=self.config.algorithm.segpo.mode,
                         )
 
                     # update critic

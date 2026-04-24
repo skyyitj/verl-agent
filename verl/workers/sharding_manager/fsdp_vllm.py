@@ -221,7 +221,12 @@ class FSDPVLLMShardingManager(BaseShardingManager):
         ):
             self.inference_engine.offload_model_weights()
         else:
-            self.inference_engine.sleep(level=1)
+            # On ROCm, vLLM's CuMemAllocator (which backs sleep) does not work
+            # correctly, causing `assert freed_bytes >= 0` to fail. Skip sleep
+            # in that case; memory is freed via empty_cache() below.
+            _is_rocm = any(k in os.environ for k in ("ROCM_PATH", "HIP_VISIBLE_DEVICES", "VLLM_USE_ROCM", "ROCM_HOME"))
+            if not _is_rocm:
+                self.inference_engine.sleep(level=1)
 
         self.module.train()
 
